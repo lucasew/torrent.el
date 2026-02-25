@@ -1,0 +1,29 @@
+[tools]
+"github:lucasew/workspaced" = "0.1.5"
+
+[tasks.lint]
+run = "workspaced codebase lint"
+
+[tasks.fmt]
+run = "workspaced codebase format"
+
+[tasks.ci]
+depends = ["lint", "test"]
+
+[tasks.install]
+depends = ["install:*"]
+
+[tasks."install:check"]
+run = "echo 'No package manager detected; skipping install'"
+
+[tasks.test]
+depends = ["test:*"]
+
+[tasks."test:check"]
+run = "echo 'No tests found'"
+
+[tasks.codegen]
+depends = ["codegen:*"]
+
+[tasks."codegen:check"]
+run = "echo 'No codegen defined'"
