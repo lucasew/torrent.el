@@ -1,77 +1,111 @@
+;;; torrent.el --- Find torrents using Google or DuckDuckGo without leaving emacs. -*- lexical-binding: t; -*-
+
 (require 'url)
 (require 's)
 
-(defun torrent-fetchurl (url)
-  "Utility function used for HTTP requests"
-  (progn
-    (message "Request '%s'" url)
-    (url-retrieve-synchronously url t t 0.5)))
+;;; Constants
 
-(defun torrent-search-google-firstpage-links (query)
-  "Search query on Google and return a list of links of the first page"
-  (ignore-errors (let* (
-	(search (torrent-fetchurl (concat "http://www.google.com/search?q=" (url-hexify-string query))))
-	(search-content (with-current-buffer search (buffer-string)))
-	(regexp "/url\\?q=.[^\"]*")
-	(links-unnormalized (s-match-strings-all regexp search-content))
-	(links (mapcar (lambda (link) (url-parse-query-string (car link) "q")) links-unnormalized))
-    ) links)))
+(defconst torrent--google-base-url "http://www.google.com/search?q="
+  "Base URL for Google search.")
 
-(defun torrent-search-duckduckgo-firstpage-links (query)
-  "Search query on DuckDuckGo and return a list of links of the first page"
-  (ignore-errors (let* (
-	(search (torrent-fetchurl (concat "https://duckduckgo.com/html?q=" (url-hexify-string query))))
-	(search-content (with-current-buffer search (buffer-string)))
-	(regexp "href=\"\\([^\"]*\\)")
-	(links-unnormalized (s-match-strings-all regexp search-content))
-	(links (--filter it (mapcar (lambda (link) (url-parse-query-string (cadr link) "uddg")) links-unnormalized)))
-    ) links)))
+(defconst torrent--ddg-base-url "https://duckduckgo.com/html?q="
+  "Base URL for DuckDuckGo search.")
 
-(defun torrent-crawl-links (links)
-  "Crawl torrent links in a new buffer from a list of site links"
-    (let* (
-	    (buf (get-buffer-create (concat "*torrent* " query)))
-	) (with-current-buffer buf (progn
-	    (erase-buffer)
-	    (switch-to-buffer buf)
-	    (insert "RESULTS FOUND\n")
-	    (mapcar (lambda (link)
-		      (when link
-			(message "Searching for magnets in '%s'\n" link)
-			(let (
-				(torrents (ignore-errors (torrent-find-magnets-in-page link)))
-				) (when torrents (progn
-				    (insert (concat "\n\nSource: " link "\n"))
-				    (mapcar #'torrent-handle-found torrents)
-			    ))))) links)
-	    (message "Done. If there is no results kill this buffer and rerun with another query or if your internet is bad just redo the same query")))))
+(defconst torrent--google-link-regexp "/url\\?q=.[^\"]*"
+  "Regexp to match links in Google search results.")
 
+(defconst torrent--ddg-link-regexp "href=\"\\([^\"]*\\)"
+  "Regexp to match links in DuckDuckGo search results.")
+
+(defconst torrent--magnet-regexp "\\(magnet:\\?[^\"' ]*\\)"
+  "Regexp to match magnet links.")
+
+;;; Helpers
+
+(defun torrent--fetch-url (url)
+  "Utility function used for HTTP requests."
+  (message "Request '%s'" url)
+  (url-retrieve-synchronously url t t 0.5))
+
+(defun torrent--parse-query-string (url key)
+  "Parse query string from URL for KEY."
+  (let ((match (car (s-match-strings-all (concat key "=\\([^&]*\\)") url))))
+    (if match
+        (let ((parsed (url-unhex-string (cadr match))))
+          (if (> (length parsed) 0) parsed nil))
+      nil)))
+
+;;; Core Logic
+
+(defun torrent--find-magnets-in-page (url)
+  "Find magnet links in the page at URL."
+  (let* ((page (torrent--fetch-url url))
+         (page-content (with-current-buffer page (buffer-string)))
+         (magnets (s-match-strings-all torrent--magnet-regexp page-content)))
+    (mapcar #'car magnets)))
+
+(defun torrent--search-engine-links (url-base query link-regexp extractor-fn)
+  "Generic search engine logic to fetch and extract links."
+  (ignore-errors
+    (let* ((search (torrent--fetch-url (concat url-base (url-hexify-string query))))
+           (search-content (with-current-buffer search (buffer-string)))
+           (links-unnormalized (s-match-strings-all link-regexp search-content)))
+      (delq nil (mapcar extractor-fn links-unnormalized)))))
+
+(defun torrent--search-google-links (query)
+  "Search QUERY on Google and return a list of links of the first page."
+  (torrent--search-engine-links
+   torrent--google-base-url
+   query
+   torrent--google-link-regexp
+   (lambda (link) (torrent--parse-query-string (car link) "q"))))
+
+(defun torrent--search-ddg-links (query)
+  "Search QUERY on DuckDuckGo and return a list of links of the first page."
+  (torrent--search-engine-links
+   torrent--ddg-base-url
+   query
+   torrent--ddg-link-regexp
+   (lambda (link) (torrent--parse-query-string (cadr link) "uddg"))))
+
+(defun torrent--handle-found (magnet)
+  "Insert found MAGNET link into the current buffer."
+  (when magnet
+    (insert (concat "\n\n\t"
+                    (s-replace-regexp "+" " " (or (torrent--parse-query-string magnet "dn") "* no name *"))
+                    "\n"
+                    magnet))))
+
+(defun torrent--crawl-links (links query)
+  "Crawl torrent LINKS for QUERY and display results in a new buffer."
+  (let ((buf (get-buffer-create (concat "*torrent* " query))))
+    (with-current-buffer buf
+      (erase-buffer)
+      (switch-to-buffer buf)
+      (insert "RESULTS FOUND\n")
+      (dolist (link links)
+        (when link
+          (message "Searching for magnets in '%s'\n" link)
+          (let ((magnets (ignore-errors (torrent--find-magnets-in-page link))))
+            (when magnets
+              (insert (concat "\n\nSource: " link "\n"))
+              (dolist (magnet magnets)
+                (torrent--handle-found magnet))))))
+      (message "Done. If there are no results, kill this buffer and rerun with another query."))))
+
+;;; Interactive Commands
+
+;;;###autoload
 (defun torrent-search-google (query)
-  "Search Google for a query and output the torrent links in a new buffer"
+  "Search Google for a QUERY and output the torrent links in a new buffer."
   (interactive "sQuery to search for: ")
-  (torrent-crawl-links (torrent-search-google-firstpage-links query)))
+  (torrent--crawl-links (torrent--search-google-links query) query))
 
+;;;###autoload
 (defun torrent-search-duckduckgo (query)
-  "Search DuckDuckGo for a query and output the torrent links in a new buffer"
+  "Search DuckDuckGo for a QUERY and output the torrent links in a new buffer."
   (interactive "sQuery to search for: ")
-  (torrent-crawl-links (torrent-search-duckduckgo-firstpage-links query)))
-  
-(defun torrent-handle-found (magnet)
-    (when magnet (insert (concat "\n\n\t"
-	(s-replace-regexp "+" " " (or (url-parse-query-string magnet "dn") "* no name *"))
-	"\n"
-	magnet))))
+  (torrent--crawl-links (torrent--search-ddg-links query) query))
 
-(defun torrent-find-magnets-in-page (url)
-  (let* (
-	 (page (torrent-fetchurl url))
-	 (page-content (with-current-buffer page (buffer-string)))
-	 (regexp "\\(magnet:\\?[^\"' ]*\\)")
-	 (links-unnormalized (s-match-strings-all regexp page-content))
-  ) (mapcar #'car links-unnormalized)))
-
-(defun url-parse-query-string (url key)
-  (let (
-	(parsed (url-unhex-string (cadar (s-match-strings-all (concat key "=\\([^&]*\\)") url)))))
-    (if (= (length parsed) 0) nil parsed)))
-
+(provide 'torrent)
+;;; torrent.el ends here
